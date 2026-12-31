@@ -873,8 +873,7 @@ body{font-family:'DM Sans',sans-serif;background:var(--crema);color:var(--marino
       <span style="font-family:'DM Mono',monospace;font-size:20px;font-weight:700;color:var(--rojo)" id="stmt-total"></span>
     </div>
     <div class="modal-actions" style="justify-content:space-between;flex-wrap:wrap;gap:6px">
-      <button class="btn-cancel" style="background:#f0eee9;color:var(--gris);font-size:11px" onclick="resetClientHistory('${stmtClientId||''}')">↺ Inicio desde hoy</button>
-      <button class="btn-cancel" style="background:#dbeafe;color:#1e40af;font-size:11px" onclick="recalcDebt('${stmtClientId||''}')">⟳ Recalcular</button>
+      <button class="btn-cancel" style="background:#dbeafe;color:#1e40af;font-size:11px" onclick="recalcDebt()">⟳ Recalcular saldo</button>
       <button class="btn-cancel" style="background:#d1fae5;color:#065f46;font-size:11px" onclick="openAddMovimiento()">+ Agregar</button>
       <button class="btn-cancel" onclick="closeModal('modal-statement')">Cerrar</button>
     </div>
@@ -2174,80 +2173,62 @@ window.toggleAppShared=async function(id,val){
   showToast(val?'Cliente disponible en Suscripciones':'Removido de Suscripciones','success');
 };
 let stmtClientId=null;
-window.openStatement=function(clientId){
+// Bitácora: cada movimiento registrado se queda (ventas, cargos y abonos). Sin cortes ni reinicios.
+window.openStatement=async function(clientId){
   stmtClientId=clientId;
   const cl=clients.find(x=>x.id===clientId);
-
-  // Semana: vie→jue. Cobra siguiente viernes.
-  // Sin filtro de fechas — todo se acumula hasta que se registre pago.
-  const allSales=sales
-    .filter(s=>s.clientId===clientId)
-    .sort((a,b)=>(a.createdAt?.seconds||0)-(b.createdAt?.seconds||0));
+  if(!cl)return;
+  let cobrosCl=[];
+  try{
+    const cs=await getDocs(collection(db,'cobros'));
+    cobrosCl=cs.docs.map(d=>({id:d.id,...d.data(),isCobro:true})).filter(co=>co.clientId===clientId);
+  }catch(e){}
+  const movs=[...sales.filter(s=>s.clientId===clientId),...cobrosCl]
+    .sort((a,b)=>(b.createdAt?.seconds||0)-(a.createdAt?.seconds||0)); // más reciente arriba
 
   const debt=cl.debt||0;
   document.getElementById('stmt-title').textContent=`CUENTA — ${cl.name}`;
-  document.getElementById('stmt-period').textContent=`Corte viernes · Todo acumulado`;
+  document.getElementById('stmt-period').textContent=`Bitácora de movimientos · ${movs.length} registros`;
   document.getElementById('stmt-total').textContent=debt>0?`$${debt.toFixed(2)}`:'Al día ✓';
   document.getElementById('stmt-total').style.color=debt>0?'var(--rojo)':'var(--verde)';
 
-  // Agrupar por semana (vie→jue)
-  function getWkFri(ts){
-    const d=new Date(ts*1000);
-    const daysBack=(d.getDay()-cutDay+7)%7;
-    const fri=new Date(d);
-    fri.setDate(d.getDate()-daysBack);
-    fri.setHours(0,0,0,0);
-    return Math.floor(fri.getTime()/1000);
-  }
-  const weeks={};
-  allSales.forEach(s=>{
-    const wk=getWkFri(s.createdAt?.seconds||0);
-    if(!weeks[wk]) weeks[wk]=[];
-    weeks[wk].push(s);
-  });
-  const sortedWeeks=Object.keys(weeks).sort((a,b)=>Number(a)-Number(b));
-
+  const btn='background:none;border:none;cursor:pointer;font-size:12px;padding:0 2px;flex-shrink:0';
   function renderRow(s){
-    const ts=s.createdAt?.seconds||0;
-    const isFri=new Date(ts*1000).getDay()===cutDay;
+    if(s.isCobro){
+      return `<div class="stmt-row" style="border-left:3px solid var(--verde);padding-left:8px">
+        <div class="stmt-date">${s.date||''} · <span style="background:#d1fae5;color:#065f46;font-size:10px;font-weight:700;padding:1px 6px;border-radius:8px">ABONO</span></div>
+        <div class="stmt-items">${s.metodo||''}${s.nota?' · '+s.nota:''}</div>
+        <div class="stmt-amount" style="color:var(--verde)">-$${(s.monto||0).toFixed(2)}</div>
+        <button onclick="deleteCobro('${s.id}',${s.monto||0},'${clientId}')" style="${btn};color:#ccc" title="Eliminar abono">✕</button>
+      </div>`;
+    }
     const its=(s.items||[]).map(i=>`${i.name}${s.isCargo?'':' ×'+i.qty}`).join(', ');
     const badge=s.isCargo?'<span style="background:#fef3c7;color:#92400e;font-size:10px;font-weight:700;padding:1px 6px;border-radius:8px;margin-right:4px">CARGO</span>':s.isSub?'<span style="background:#ede9fe;color:#5b21b6;font-size:10px;font-weight:700;padding:1px 6px;border-radius:8px;margin-right:4px">SUB</span>':'';
-    const friTag=isFri?'<span style="background:#fed7aa;color:#9a3412;font-size:9px;font-weight:700;padding:1px 5px;border-radius:6px;margin-left:4px">VIE</span>':'';
     const sc=s.paid?'var(--verde)':'var(--rojo)';
-    return `<div class="stmt-row" style="${isFri?'background:#fff7ed;border-radius:6px;padding:3px 6px':''}">
-      <div class="stmt-date">${s.date||''}${friTag} · ${badge}<span style="color:${sc};font-weight:600">${s.paid?'Pagado':'Pendiente'}</span></div>
+    return `<div class="stmt-row">
+      <div class="stmt-date">${s.date||''} · ${badge}<span style="color:${sc};font-weight:600">${s.paid?'Pagado':'Pendiente'}</span></div>
       <div class="stmt-items">${its}</div>
-      <div class="stmt-amount" style="color:${sc}">$${s.total.toFixed(2)}</div>
-      <button onclick="openEditMovimiento('${s.id}',${s.total},${s.paid},'${stmtClientId}')" style="background:none;border:none;cursor:pointer;color:#93c5fd;font-size:12px;padding:0 2px;flex-shrink:0" title="Editar">✎</button>
-      <button onclick="deleteSaleOrCargo('${s.id}',${s.total},'${stmtClientId}',${s.paid},${s.isCargo||false})" style="background:none;border:none;cursor:pointer;color:#ccc;font-size:12px;padding:0 2px;flex-shrink:0" title="Eliminar">✕</button>
+      <div class="stmt-amount" style="color:${sc}">$${(s.total||0).toFixed(2)}</div>
+      <button onclick="openEditMovimiento('${s.id}',${s.total||0},${!!s.paid},'${clientId}')" style="${btn};color:#93c5fd" title="Editar">✎</button>
+      <button onclick="deleteSaleOrCargo('${s.id}',${s.total||0},'${clientId}',${!!s.paid},${s.isCargo||false})" style="${btn};color:#ccc" title="Eliminar">✕</button>
     </div>`;
   }
-
-  let html='';
-  if(!allSales.length){
-    html='<div style="color:var(--verde);font-size:14px;font-weight:600;padding:16px 0;text-align:center">✓ Sin movimientos</div>';
-  } else {
-    sortedWeeks.forEach(wkTs=>{
-      const wkSales=weeks[wkTs];
-      const fri=new Date(Number(wkTs)*1000);
-      const thu=new Date(fri); thu.setDate(fri.getDate()+6);
-      const cobra=new Date(fri); cobra.setDate(fri.getDate()+7);
-      const pending=wkSales.filter(s=>!s.paid).reduce((a,s)=>a+s.total,0);
-      const lbl=`${fri.toLocaleDateString('es-MX',{day:'numeric',month:'short'})} – ${thu.toLocaleDateString('es-MX',{day:'numeric',month:'short'})}`;
-      const cobraLbl=cobra.toLocaleDateString('es-MX',{weekday:'short',day:'numeric',month:'short'});
-      html+=`<div style="display:flex;align-items:center;justify-content:space-between;background:var(--marino);color:#fff;border-radius:8px;padding:7px 12px;margin:10px 0 4px;gap:8px">
-        <div>
-          <div style="font-family:'Bebas Neue',cursive;letter-spacing:1px;font-size:13px">${lbl}</div>
-          <div style="font-size:9px;opacity:.6">Cobra: ${cobraLbl}</div>
-        </div>
-        ${pending>0?`<span style="font-family:'DM Mono',monospace;font-size:13px;font-weight:700;color:#fca5a5">$${pending.toFixed(2)}</span>`:'<span style="font-size:11px;color:#86efac;font-weight:600">✓ Pagado</span>'}
-      </div>`;
-      html+=wkSales.map(renderRow).join('');
-    });
-  }
-
-  document.getElementById('stmt-body').innerHTML=html;
+  document.getElementById('stmt-body').innerHTML=movs.length
+    ?movs.map(renderRow).join('')
+    :'<div style="color:var(--gris);font-size:13px;padding:16px 0;text-align:center">Sin movimientos</div>';
   openModal('modal-statement');
+};
+// Eliminar un abono registrado por error: regresa el monto al saldo
+window.deleteCobro=async function(cobroId,monto,clientId){
+  if(!confirm(`¿Eliminar este abono de $${Number(monto).toFixed(2)}? El monto se vuelve a sumar al saldo.`))return;
+  const cl=clients.find(x=>x.id===clientId);
+  setSyncing();
+  await deleteDoc(doc(db,'cobros',cobroId));
+  if(cl) await updateDoc(doc(db,'clients',clientId),{debt:(cl.debt||0)+Number(monto)});
+  try{await logAudit('borrado',`Abono eliminado — ${cl?.name||''} $${Number(monto).toFixed(2)}`);}catch(e){}
+  setSynced();
+  showToast('Abono eliminado','success');
+  setTimeout(()=>openStatement(clientId),400);
 };
 window.openPago=function(clientId){
   payClientId=clientId;const c=clients.find(x=>x.id===clientId);
@@ -2468,6 +2449,7 @@ window.deleteSaleOrCargo=async function(saleId,total,clientId,wasPaid,isCargo){
     await logAudit('borrado',`Venta eliminada — ${sale?.clientName||''} $${total.toFixed(2)}`);
     setSynced();showToast('Movimiento eliminado','success');
   }
+  if(document.getElementById('modal-statement').classList.contains('open')&&stmtClientId===clientId) setTimeout(()=>openStatement(clientId),400);
 };
 
 // DASHBOARD
@@ -3016,6 +2998,7 @@ window.confirmarAddMovimiento=async function(){
 
 // ── RECALCULATE DEBT FROM ACTUAL SALES ──
 window.recalcDebt=async function(clientId){
+  clientId=clientId||stmtClientId;
   if(!clientId){showToast('Error: sin cliente','error');return;}
   const cl=clients.find(x=>x.id===clientId);
   if(!cl)return;
@@ -3032,17 +3015,6 @@ window.recalcDebt=async function(clientId){
 };
 
 // ── RESET CLIENT HISTORY ──
-window.resetClientHistory=async function(clientId){
-  if(!clientId){showToast('Error: sin cliente','error');return;}
-  const cl=clients.find(x=>x.id===clientId);
-  if(!cl)return;
-  if(!confirm(`¿Iniciar historial de ${cl.name} desde hoy? Las ventas anteriores ya no aparecerán en su cuenta.`))return;
-  setSyncing();
-  await updateDoc(doc(db,'clients',clientId),{lastResetAt:Math.floor(Date.now()/1000)});
-  setSynced();
-  showToast(`Historial de ${cl.name} reiniciado desde hoy`,'success');
-  closeModal('modal-statement');
-};
 
 // ── PRODUCT VISIBILITY ──
 window.toggleProductVisible=async function(prodId, makeVisible){
@@ -3147,7 +3119,6 @@ window.confirmarCobro=async function(){
   const updateData={debt:newDebt};
   // ── Borrón y cuenta nueva: si queda en 0, guardar timestamp ──
   if(newDebt===0){
-    updateData.lastResetAt=Math.floor(Date.now()/1000);
     // Mark all pending sales as paid
     const pendingSales=sales.filter(s=>s.clientId===cobroClientId&&!s.paid);
     for(const s of pendingSales) await updateDoc(doc(db,'sales',s.id),{paid:true});
@@ -3161,7 +3132,7 @@ window.confirmarCobro=async function(){
     date:new Date().toLocaleString('es-MX'),createdAt:serverTimestamp()
   });
   setSynced();closeModal('modal-cobro');
-  if(newDebt===0) showToast(`${cl.name} — Cuenta liquidada ✓ Borrón y cuenta nueva`,'success');
+  if(newDebt===0) showToast(`${cl.name} — Cuenta liquidada ✓`,'success');
   else showToast('$'+montoEfectivo.toFixed(2)+' cobrado — Resta $'+newDebt.toFixed(2),'success');
 };
 
@@ -3216,122 +3187,81 @@ function checkCustomerView(){
   const slug=new URLSearchParams(window.location.search).get('cuenta');
   if(!slug) return;
   document.getElementById('loading-screen').style.display='none';
-  document.body.innerHTML=`<div style="min-height:100vh;background:#F5F0E8;font-family:'DM Sans',sans-serif"><div style="background:#0C2340;padding:16px 20px;display:flex;align-items:center;gap:12px"><div style="background:#C8102E;width:36px;height:36px;border-radius:8px;display:flex;align-items:center;justify-content:center;font-family:'Bebas Neue',cursive;font-size:18px;color:#fff">T</div><div style="font-family:'Bebas Neue',cursive;font-size:20px;letter-spacing:2px;color:#F5F0E8">LA <span style="color:#C8102E">TIENDITA</span></div></div><div style="max-width:600px;margin:0 auto;padding:20px"><div style="background:#fff;border-radius:16px;padding:24px;margin-bottom:16px;box-shadow:0 2px 12px rgba(12,35,64,.08)"><div style="font-size:11px;text-transform:uppercase;letter-spacing:.8px;color:#8a8a9a;margin-bottom:4px">Estado de cuenta</div><div id="cv-name" style="font-family:'Bebas Neue',cursive;font-size:28px;color:#0C2340">Cargando...</div><div style="margin-top:16px;display:flex;justify-content:space-between;align-items:center"><div><div style="font-size:11px;color:#8a8a9a;text-transform:uppercase">Saldo pendiente</div><div id="cv-debt" style="font-family:monospace;font-size:32px;font-weight:700;color:#C8102E">...</div></div><div id="cv-status" style="font-size:13px;font-weight:600;padding:6px 14px;border-radius:20px;background:#f0eee9">...</div></div></div><div style="background:#fff;border-radius:16px;overflow:hidden;box-shadow:0 2px 12px rgba(12,35,64,.08)"><div style="background:#0C2340;padding:12px 16px;font-family:'Bebas Neue',cursive;font-size:16px;letter-spacing:1px;color:#F5F0E8">HISTORIAL</div><div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse"><thead><tr style="background:#f0eee9"><th style="padding:10px 12px;text-align:left;font-size:10px;text-transform:uppercase;color:#8a8a9a">Fecha</th><th style="padding:10px 12px;text-align:left;font-size:10px;text-transform:uppercase;color:#8a8a9a">Concepto</th><th style="padding:10px 12px;text-align:left;font-size:10px;text-transform:uppercase;color:#8a8a9a">Monto</th></tr></thead><tbody id="cv-tbody"><tr><td colspan="4" style="text-align:center;padding:30px;color:#999">Cargando...</td></tr></tbody></table></div></div><div style="text-align:center;padding:20px;font-size:11px;color:#8a8a9a">La Tiendita de Don Migue · Solo lectura</div></div></div>`;
+  document.body.innerHTML=`<div style="min-height:100vh;background:#F5F0E8;font-family:'DM Sans',sans-serif"><div style="background:#0C2340;padding:16px 20px;display:flex;align-items:center;gap:12px"><div style="background:#C8102E;width:36px;height:36px;border-radius:8px;display:flex;align-items:center;justify-content:center;font-family:'Bebas Neue',cursive;font-size:18px;color:#fff">T</div><div style="font-family:'Bebas Neue',cursive;font-size:20px;letter-spacing:2px;color:#F5F0E8">LA <span style="color:#C8102E">TIENDITA</span></div></div><div style="max-width:600px;margin:0 auto;padding:20px"><div style="background:#fff;border-radius:16px;padding:24px;margin-bottom:16px;box-shadow:0 2px 12px rgba(12,35,64,.08)"><div style="font-size:11px;text-transform:uppercase;letter-spacing:.8px;color:#8a8a9a;margin-bottom:4px">Estado de cuenta</div><div id="cv-name" style="font-family:'Bebas Neue',cursive;font-size:28px;color:#0C2340">Cargando...</div><div style="margin-top:16px;display:flex;justify-content:space-between;align-items:center"><div><div style="font-size:11px;color:#8a8a9a;text-transform:uppercase">Saldo pendiente</div><div id="cv-debt" style="font-family:monospace;font-size:32px;font-weight:700;color:#C8102E">...</div></div><div id="cv-status" style="font-size:13px;font-weight:600;padding:6px 14px;border-radius:20px;background:#f0eee9">...</div></div></div><div style="background:#fff;border-radius:16px;overflow:hidden;box-shadow:0 2px 12px rgba(12,35,64,.08)"><div style="background:#0C2340;padding:12px 16px;font-family:'Bebas Neue',cursive;font-size:16px;letter-spacing:1px;color:#F5F0E8">MOVIMIENTOS · ÚLTIMOS 15 DÍAS</div><div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse"><thead><tr style="background:#f0eee9"><th style="padding:10px 12px;text-align:left;font-size:10px;text-transform:uppercase;color:#8a8a9a">Fecha</th><th style="padding:10px 12px;text-align:left;font-size:10px;text-transform:uppercase;color:#8a8a9a">Concepto</th><th style="padding:10px 12px;text-align:left;font-size:10px;text-transform:uppercase;color:#8a8a9a">Monto</th></tr></thead><tbody id="cv-tbody"><tr><td colspan="4" style="text-align:center;padding:30px;color:#999">Cargando...</td></tr></tbody></table></div></div><div style="text-align:center;padding:20px;font-size:11px;color:#8a8a9a">La Tiendita de Don Migue · Solo lectura</div></div></div>`;
   // inject price list section after body renders
   const priceSection=document.createElement('div');
   priceSection.style.cssText='max-width:600px;margin:0 auto;padding:0 20px 20px';
   priceSection.innerHTML='<div style="background:#fff;border-radius:16px;overflow:hidden;box-shadow:0 2px 12px rgba(12,35,64,.08);margin-top:0"><div style="background:#0C2340;padding:12px 16px;font-family:\'Bebas Neue\',cursive;font-size:16px;letter-spacing:1px;color:#F5F0E8">LISTA DE PRECIOS</div><div id="cv-pricelist" style="padding:12px 16px"><div style="text-align:center;padding:16px;color:#999;font-size:13px">Cargando...</div></div></div>';
   document.body.appendChild(priceSection);
+  // Bitácora del cliente: últimos 15 días, ventas + cargos + abonos. Solo lectura.
+  let cvClient=null,cvSales=[],cvCobros=[];
+  const cvSince=()=>Math.floor((Date.now()-15*24*60*60*1000)/1000);
+  const td='padding:9px 12px;border-bottom:1px solid #f0eee9';
+  function cvRender(){
+    if(!cvClient)return;
+    const debt=cvClient.debt||0;
+    document.getElementById('cv-debt').textContent='$'+debt.toFixed(2);
+    document.getElementById('cv-debt').style.color=debt>0?'#C8102E':'#16a34a';
+    document.getElementById('cv-status').textContent=debt>0?'Saldo pendiente':'Al día ✓';
+    document.getElementById('cv-status').style.color=debt>0?'#C8102E':'#16a34a';
+    const since=cvSince();
+    const movs=[...cvSales,...cvCobros]
+      .filter(m=>m.clientId===cvClient.id&&(m.createdAt?.seconds||0)>=since)
+      .sort((a,b)=>(b.createdAt?.seconds||0)-(a.createdAt?.seconds||0));
+    const tbody=document.getElementById('cv-tbody');
+    if(!movs.length){
+      tbody.innerHTML='<tr><td colspan="3" style="text-align:center;padding:20px;color:#8a8a9a">Sin movimientos en los últimos 15 días</td></tr>';
+      return;
+    }
+    tbody.innerHTML=movs.map(m=>{
+      if(m._cobro){
+        return `<tr style="background:#f0fdf4">
+          <td style="${td};font-size:11px;color:#8a8a9a;white-space:nowrap">${m.date||''}</td>
+          <td style="${td};font-size:12px"><span style="background:#d1fae5;color:#065f46;font-size:10px;font-weight:700;padding:1px 5px;border-radius:6px;margin-right:3px">ABONO</span>${m.metodo||''}${m.nota?' · '+m.nota:''}</td>
+          <td style="${td};font-family:monospace;font-size:13px;font-weight:700;color:#16a34a">-$${(m.monto||0).toFixed(2)}</td>
+        </tr>`;
+      }
+      const items=(m.items||[]).map(i=>m.isCargo?i.name:`${i.name} ×${i.qty}`).join(', ');
+      const badge=m.isCargo?'<span style="background:#fef3c7;color:#92400e;font-size:10px;font-weight:700;padding:1px 5px;border-radius:6px;margin-right:3px">CARGO</span>':m.isSub?'<span style="background:#ede9fe;color:#5b21b6;font-size:10px;font-weight:700;padding:1px 5px;border-radius:6px;margin-right:3px">SUB</span>':'';
+      const sc=m.paid?'#16a34a':'#C8102E';
+      return `<tr>
+        <td style="${td};font-size:11px;color:#8a8a9a;white-space:nowrap">${m.date||''}</td>
+        <td style="${td};font-size:12px">${badge}${items}${m.paid?' <span style="font-size:10px;color:#16a34a;font-weight:600">· Pagado</span>':''}</td>
+        <td style="${td};font-family:monospace;font-size:13px;font-weight:700;color:${sc}">$${(m.total||0).toFixed(2)}</td>
+      </tr>`;
+    }).join('');
+  }
   onSnapshot(collection(db,'clients'),snap=>{
     const cls=snap.docs.map(d=>({id:d.id,...d.data()}));
-    const client=cls.find(cc=>cc.slug===slug);
-    if(!client){document.getElementById('cv-name').textContent='Cliente no encontrado';return;}
-    document.getElementById('cv-name').textContent=client.name;
-    document.getElementById('cv-debt').textContent='$'+(client.debt||0).toFixed(2);
-    const hd=(client.debt||0)>0;
-    document.getElementById('cv-status').textContent=hd?'Saldo pendiente':'Al día';
-    document.getElementById('cv-status').style.color=hd?'#C8102E':'#16a34a';
-    // Real-time — only unpaid sales since last reset
-    onSnapshot(query(collection(db,'sales'),orderBy('createdAt','desc')),salesSnap=>{
-      // ── Weekly cut: viernes a jueves ──
-      const now=new Date();
-      const dayOfWeek=now.getDay(); // 0=Sun,1=Mon,...,5=Fri,6=Sat
-      const cutDayJS=5; // Friday
-      // Days since last Friday (if today IS Friday, daysBack=0)
-      const daysBack=(dayOfWeek-cutDayJS+7)%7;
-      const lastFriday=new Date(now);
-      lastFriday.setDate(now.getDate()-daysBack);
-      lastFriday.setHours(0,0,0,0);
-      const lastFridayTs=Math.floor(lastFriday.getTime()/1000);
-      // Previous Friday (7 days before)
-      const prevFriday=new Date(lastFriday);
-      prevFriday.setDate(lastFriday.getDate()-7);
-      const prevFridayTs=Math.floor(prevFriday.getTime()/1000);
-
-      // ── Weekly cut: hide only THIS Friday onwards ──
-      // Todo agrupado por semana — sin filtro de fechas, sin reinicios automáticos
-      const allSalesCV=salesSnap.docs.map(d=>({id:d.id,...d.data()}))
-        .filter(s=>s.clientId===client.id)
-        .sort((a,b)=>(a.createdAt?.seconds||0)-(b.createdAt?.seconds||0));
-
-      const debt=client.debt||0;
-      document.getElementById('cv-debt').textContent='$'+debt.toFixed(2);
-      document.getElementById('cv-status').textContent=debt>0?'Saldo pendiente':'Al día ✓';
-      document.getElementById('cv-status').style.color=debt>0?'#C8102E':'#16a34a';
-
-      // Group by week starting on Friday
-      function getWkStart(ts){
-        const d=new Date(ts*1000);
-        const dBack=(d.getDay()-cutDayJS+7)%7;
-        const fri=new Date(d); fri.setDate(d.getDate()-dBack); fri.setHours(0,0,0,0);
-        return Math.floor(fri.getTime()/1000);
-      }
-      const weeksCV={};
-      allSalesCV.forEach(s=>{
-        const wk=getWkStart(s.createdAt?.seconds||0);
-        if(!weeksCV[wk]) weeksCV[wk]=[];
-        weeksCV[wk].push(s);
-      });
-      const sortedWksCV=Object.keys(weeksCV).sort((a,b)=>Number(a)-Number(b));
-
-      const tbody=document.getElementById('cv-tbody');
-      if(!allSalesCV.length){
-        tbody.innerHTML='<tr><td colspan="3" style="text-align:center;padding:20px;color:#16a34a;font-weight:600">✓ Sin movimientos</td></tr>';
-      } else {
-        let rows='';
-        sortedWksCV.forEach(wkTs=>{
-          const wkSales=weeksCV[wkTs];
-          const wkDate=new Date(Number(wkTs)*1000);
-          const wkEnd=new Date(wkDate); wkEnd.setDate(wkDate.getDate()+6);
-          const wkPending=wkSales.filter(s=>!s.paid).reduce((a,s)=>a+s.total,0);
-          const wkLabel=`${wkDate.toLocaleDateString('es-MX',{day:'numeric',month:'short'})} – ${wkEnd.toLocaleDateString('es-MX',{day:'numeric',month:'short'})}`;
-          rows+=`<tr><td colspan="3" style="background:#0C2340;color:#fff;padding:7px 12px;font-size:11px;font-weight:700;letter-spacing:.5px">
-            📅 ${wkLabel}${wkPending>0?` · <span style="color:#fca5a5">Pendiente $${wkPending.toFixed(2)}</span>`:'<span style="color:#86efac"> · ✓ Pagado</span>'}
-          </td></tr>`;
-          wkSales.forEach(s=>{
-            const ts=s.createdAt?.seconds||0;
-            const sDate=new Date(ts*1000);
-            const isFriday=sDate.getDay()===cutDayJS;
-            const items=(s.items||[]).map(i=>s.isCargo?i.name:`${i.name} ×${i.qty}`).join(', ');
-            const badge=s.isCargo?'<span style="background:#fef3c7;color:#92400e;font-size:10px;font-weight:700;padding:1px 5px;border-radius:6px;margin-right:3px">CARGO</span>':s.isSub?'<span style="background:#ede9fe;color:#5b21b6;font-size:10px;font-weight:700;padding:1px 5px;border-radius:6px;margin-right:3px">SUB</span>':'';
-            const friTag=isFriday?'<span style="background:#fed7aa;color:#9a3412;font-size:9px;font-weight:700;padding:1px 4px;border-radius:5px;margin-left:3px">VIE</span>':'';
-            const rowBg=isFriday?'background:#fff7ed':'';
-            const sc=s.paid?'#16a34a':'#C8102E';
-            rows+=`<tr style="${rowBg}">
-              <td style="padding:9px 12px;border-bottom:1px solid #f0eee9;font-size:11px;color:#8a8a9a;white-space:nowrap">${s.date||''}${friTag}</td>
-              <td style="padding:9px 12px;border-bottom:1px solid #f0eee9;font-size:12px">${badge}${items}</td>
-              <td style="padding:9px 12px;border-bottom:1px solid #f0eee9;font-family:monospace;font-size:13px;font-weight:700;color:${sc}">$${s.total.toFixed(2)}</td>
-            </tr>`;
-          });
-        });
-        tbody.innerHTML=rows;
-      }
-
-      // ── PRICE LIST ──
-      onSnapshot(collection(db,'products'),prodSnap=>{
-        const priceProds=prodSnap.docs.map(d=>({id:d.id,...d.data()}))
-          .filter(p=>p.visible!==false)
-          .sort((a,b)=>a.cat.localeCompare(b.cat,'es')||a.name.localeCompare(b.name,'es'));
-        const cats=[...new Set(priceProds.map(p=>p.cat))];
-        const priceEl=document.getElementById('cv-pricelist');
-        if(!priceEl)return;
-        priceEl.innerHTML=cats.map(cat=>{
-          const catProds=priceProds.filter(p=>p.cat===cat);
-          const rows=catProds.map(p=>`
-            <div style="display:flex;align-items:center;gap:10px;padding:8px 0;border-bottom:1px solid #f0eee9">
-              <div style="width:36px;height:36px;border-radius:8px;overflow:hidden;background:#f5f0e8;flex-shrink:0;display:flex;align-items:center;justify-content:center">
-                ${p.photo?`<img src="${p.photo}" style="width:100%;height:100%;object-fit:cover">`:'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ccc" stroke-width="1.5" width="18" height="18"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/></svg>'}
-              </div>
-              <div style="flex:1;font-size:13px;font-weight:500">${p.name}</div>
-              <div style="font-family:monospace;font-size:14px;font-weight:700;color:#C8102E">$${p.price.toFixed(2)}</div>
-            </div>`).join('');
-          return `<div style="margin-bottom:16px">
-            <div style="font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:.8px;color:#8a8a9a;padding:6px 0 4px;border-bottom:2px solid #0C2340;margin-bottom:4px">${cat}</div>
-            ${rows}
-          </div>`;
-        }).join('');
-      });
-    });
+    cvClient=cls.find(cc=>cc.slug===slug)||null;
+    if(!cvClient){document.getElementById('cv-name').textContent='Cliente no encontrado';return;}
+    document.getElementById('cv-name').textContent=cvClient.name;
+    cvRender();
+  });
+  onSnapshot(collection(db,'sales'),ss=>{cvSales=ss.docs.map(d=>({id:d.id,...d.data()}));cvRender();});
+  onSnapshot(collection(db,'cobros'),cs=>{cvCobros=cs.docs.map(d=>({id:d.id,...d.data(),_cobro:true}));cvRender();},()=>{});
+  // ── LISTA DE PRECIOS ──
+  onSnapshot(collection(db,'products'),prodSnap=>{
+    const priceProds=prodSnap.docs.map(d=>({id:d.id,...d.data()}))
+      .filter(p=>p.visible!==false)
+      .sort((a,b)=>(a.cat||'').localeCompare(b.cat||'','es')||(a.name||'').localeCompare(b.name||'','es'));
+    const cats=[...new Set(priceProds.map(p=>p.cat))];
+    const priceEl=document.getElementById('cv-pricelist');
+    if(!priceEl)return;
+    priceEl.innerHTML=cats.map(cat=>{
+      const rows=priceProds.filter(p=>p.cat===cat).map(p=>`
+        <div style="display:flex;align-items:center;gap:10px;padding:8px 0;border-bottom:1px solid #f0eee9">
+          <div style="width:36px;height:36px;border-radius:8px;overflow:hidden;background:#f5f0e8;flex-shrink:0;display:flex;align-items:center;justify-content:center">
+            ${p.photo?`<img src="${p.photo}" style="width:100%;height:100%;object-fit:cover">`:'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ccc" stroke-width="1.5" width="18" height="18"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/></svg>'}
+          </div>
+          <div style="flex:1;font-size:13px;font-weight:500">${p.name}</div>
+          <div style="font-family:monospace;font-size:14px;font-weight:700;color:#C8102E">$${Number(p.price||0).toFixed(2)}</div>
+        </div>`).join('');
+      return `<div style="margin-bottom:16px">
+        <div style="font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:.8px;color:#8a8a9a;padding:6px 0 4px;border-bottom:2px solid #0C2340;margin-bottom:4px">${cat}</div>
+        ${rows}
+      </div>`;
+    }).join('');
   });
 }
 
